@@ -87,6 +87,8 @@ struct GlimmerEngineOptions {
     int image_cache_disk_mib = 2048;
     int image_cache_disk_days = 30;
     std::string kv_spill_dir;               // Optional NVMe directory for Tier-2 KV spill / persistent snapshots
+    int conversation_cache_mib = 0;         // Opt-in Host-RAM LRU conversation KV cache budget in MiB (0 = off)
+    int conversation_cache_min_tokens = 1024; // Minimum tokens for a conversation to be parked in Host RAM
 };
 
 struct BatchSlotStep {
@@ -161,6 +163,10 @@ public:
     // Match longest cached prefix against expanded text/multimodal token IDs.
     int match_cached_prefix(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
                             const std::function<int(int)>& clamp_fn = nullptr) const;
+
+    // Match longest cached prefix across live VRAM and Host-RAM conversation cache (parking/restoring as needed).
+    int prepare_prefix_cache(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                             const std::function<int(int)>& clamp_fn = nullptr);
 
     // Single-snapshot image preparation: hashes raw file bytes, hits RAM/disk cache or encodes to canonical BF16.
     bool prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,

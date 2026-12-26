@@ -16,6 +16,7 @@
 #include "glimmer_hip_wmma.cuh"
 #include "nc_elastic_hip.hpp"
 
+#include "../glimmer_conv_cache.hpp"
 #include "../glimmer_cpu_ffn.hpp"
 #include "../glimmer_cpu_selector.hpp"
 #include "../glimmer_engine.hpp"
@@ -789,8 +790,11 @@ struct GlimmerEngine::Impl {
 
     // Solo prompt prefix cache state
     std::vector<int32_t> cached_prompt;
+    int cached_prompt_turn_len = 0;
     int kv_valid_end = 0;
     bool kv_corrupted = false;
+    GlimmerConvCache conv_cache;
+    GlimmerSwaCheckpoint live_prompt_swa_ckpt;
 
     // Priority-ordered lossless VRAM-headroom IQ* -> zero-LUT repacking registry (with dynamic KV-growth eviction)
     std::string target_gguf_path;
@@ -854,11 +858,338 @@ struct GlimmerEngine::Impl {
 
     void invalidate_cache() {
         cached_prompt.clear();
+        cached_prompt_turn_len = 0;
+        live_prompt_swa_ckpt.clear();
         target_swa_oldest = 0;
         draft_kv_oldest = 0;
         draft_kv_valid_from = 0;
         kv_valid_end = 0;
         kv_corrupted = true;
+    }
+
+    void solo_layer_kv_ptrs(int l, void*& k_ptr, void*& v_ptr, size_t& row_bytes) const noexcept {
+        const int d = model.layers[l].device;
+        const auto& w = ws[d];
+        const bool is_full = (model.cfg.sw_pattern[l] == 0);
+        const KvMode lkv = is_full ? global_kv_mode : swa_kv_mode;
+        row_bytes = kv_row_bytes_for_mode(lkv, model.cfg.n_kv, model.cfg.head_dim);
+        if (lkv == KvMode::Fp16) {
+            k_ptr = w.cache_k[l];
+            v_ptr = w.cache_v[l];
+        } else {
+            k_ptr = w.cache_k8[l];
+            v_ptr = w.cache_v8[l];
+        }
+    }
+
+    void sync_all_devices() {
+        for (int d = 0; d < model.num_gpus; ++d) {
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaStreamSynchronize(ws[d].stream));
+        }
+    }
+
+    void capture_live_prompt_swa_checkpoint(int prompt_len) {
+        if (!conv_cache.enabled() || paged_batch_active || kv_corrupted ||
+            prompt_len < conv_cache.min_tokens || target_swa_alloc_cap <= 0) {
+            live_prompt_swa_ckpt.clear();
+            return;
+        }
+        const auto& cfg = model.cfg;
+        const int rows = std::min(prompt_len, target_swa_alloc_cap);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        size_t n_swa = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] != 0) ++n_swa;
+        }
+        const size_t layer_half = static_cast<size_t>(rows) * swa_rb;
+        const size_t total_bytes = n_swa * 2u * layer_half;
+        if (total_bytes == 0 || total_bytes > conv_cache.budget_bytes / 2u) {
+            live_prompt_swa_ckpt.clear();
+            return;
+        }
+        try {
+            live_prompt_swa_ckpt.swa_kv.resize(total_bytes);
+        } catch (const std::bad_alloc&) {
+            live_prompt_swa_ckpt.clear();
+            return;
+        }
+        size_t off = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            const int d = model.layers[l].device;
+            void* kp = nullptr;
+            void* vp = nullptr;
+            size_t rb = 0;
+            solo_layer_kv_ptrs(l, kp, vp, rb);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                live_prompt_swa_ckpt.swa_kv.data() + off, kp, layer_half,
+                cudaMemcpyDeviceToHost, ws[d].stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                live_prompt_swa_ckpt.swa_kv.data() + off + layer_half, vp, layer_half,
+                cudaMemcpyDeviceToHost, ws[d].stream));
+            off += 2u * layer_half;
+        }
+        sync_all_devices();
+        live_prompt_swa_ckpt.len = prompt_len;
+        live_prompt_swa_ckpt.swa_rows_saved = rows;
+        live_prompt_swa_ckpt.target_swa_oldest = target_swa_oldest;
+    }
+
+    bool restore_live_swa_checkpoint(int restore_len) {
+        if (!live_prompt_swa_ckpt.valid() || restore_len <= 0 ||
+            restore_len > live_prompt_swa_ckpt.len || restore_len > static_cast<int>(cached_prompt.size())) {
+            return false;
+        }
+        const double t0 = now_sec();
+        const auto& cfg = model.cfg;
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t layer_half = static_cast<size_t>(live_prompt_swa_ckpt.swa_rows_saved) * swa_rb;
+        kv_corrupted = true;
+        size_t off = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) continue;
+            const int d = model.layers[l].device;
+            void* kp = nullptr;
+            void* vp = nullptr;
+            size_t rb = 0;
+            solo_layer_kv_ptrs(l, kp, vp, rb);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                kp, live_prompt_swa_ckpt.swa_kv.data() + off, layer_half,
+                cudaMemcpyHostToDevice, ws[d].stream));
+            GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                vp, live_prompt_swa_ckpt.swa_kv.data() + off + layer_half, layer_half,
+                cudaMemcpyHostToDevice, ws[d].stream));
+            off += 2u * layer_half;
+        }
+        sync_all_devices();
+        target_swa_oldest = live_prompt_swa_ckpt.target_swa_oldest;
+        draft_kv_oldest = restore_len;
+        draft_kv_valid_from = restore_len;
+        cached_prompt.resize(static_cast<size_t>(restore_len));
+        cached_prompt_turn_len = std::min(cached_prompt_turn_len, restore_len);
+        kv_valid_end = restore_len;
+        kv_corrupted = false;
+        const double ms = (now_sec() - t0) * 1000.0;
+        std::fprintf(stderr,
+                     "[glimmer] conversation cache: restored %d tokens (%.1f MiB SWA-ckpt in %.1f ms); parked=%zu bytes=%zu\n",
+                     restore_len, static_cast<double>(off) / (1024.0 * 1024.0), ms,
+                     conv_cache.entries.size(), conv_cache.used_bytes());
+        return true;
+    }
+
+    void park_live_conversation(int& protect_idx) {
+        if (!conv_cache.enabled() || paged_batch_active || kv_corrupted) return;
+        const int saved_len = static_cast<int>(cached_prompt.size());
+        if (saved_len < conv_cache.min_tokens || saved_len > kv_valid_end) return;
+        if (conv_cache.already_covered_by_parked(cached_prompt, target_swa_oldest)) return;
+
+        const auto& cfg = model.cfg;
+        const auto& dc = model.df_cfg;
+        const size_t global_rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        size_t n_global = 0, n_swa = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            if (cfg.sw_pattern[l] == 0) ++n_global;
+            else ++n_swa;
+        }
+        const size_t global_half = static_cast<size_t>(saved_len) * global_rb;
+        const size_t global_bytes = n_global * 2u * global_half;
+        const int swa_rows = (target_swa_alloc_cap > 0) ? std::min(saved_len, target_swa_alloc_cap) : 0;
+        const size_t swa_half = static_cast<size_t>(swa_rows) * swa_rb;
+        const size_t swa_bytes = n_swa * 2u * swa_half;
+        const bool save_draft = dc.enabled && draft_kv_alloc_cap > 0;
+        const int draft_rows = save_draft ? std::min(saved_len, draft_kv_alloc_cap) : 0;
+        const size_t draft_half = static_cast<size_t>(draft_rows) *
+                                  static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
+        const size_t draft_bytes = save_draft ? (static_cast<size_t>(dc.n_layers) * 2u * draft_half) : 0u;
+
+        const bool keep_prompt_ckpt = live_prompt_swa_ckpt.valid() &&
+                                      live_prompt_swa_ckpt.len < saved_len &&
+                                      live_prompt_swa_ckpt.target_swa_oldest < target_swa_oldest;
+        const size_t ckpt_bytes = keep_prompt_ckpt ? live_prompt_swa_ckpt.bytes() : 0u;
+        const size_t need_bytes = global_bytes + swa_bytes + draft_bytes + ckpt_bytes +
+                                  static_cast<size_t>(saved_len) * sizeof(int32_t);
+
+        const int dropped = conv_cache.drop_superseded(cached_prompt, cached_prompt_turn_len, protect_idx);
+        if (dropped > 0) {
+            std::fprintf(stderr, "[glimmer] conversation cache: dropped %d superseded snapshot(s); parked=%zu\n",
+                         dropped, conv_cache.entries.size());
+        }
+        if (!conv_cache.make_room(need_bytes, protect_idx)) {
+            std::fprintf(stderr,
+                         "[glimmer] conversation cache: skip parking (exceeds available budget %.1f MiB > %.1f MiB)\n",
+                         static_cast<double>(need_bytes) / (1024.0 * 1024.0),
+                         static_cast<double>(conv_cache.budget_bytes) / (1024.0 * 1024.0));
+            return;
+        }
+
+        const double t0 = now_sec();
+        ParkedGlimmerConversation entry;
+        try {
+            entry.tokens = cached_prompt;
+            entry.global_kv.resize(global_bytes);
+            entry.swa_kv.resize(swa_bytes);
+            if (draft_bytes > 0) entry.draft_kv.resize(draft_bytes);
+        } catch (const std::bad_alloc&) {
+            std::fprintf(stderr, "[glimmer] conversation cache: allocation failed; skip parking\n");
+            return;
+        }
+        entry.saved_len = saved_len;
+        entry.prompt_len = (cached_prompt_turn_len > 0) ? std::min(cached_prompt_turn_len, saved_len) : saved_len;
+        entry.swa_rows_saved = swa_rows;
+        entry.draft_rows_saved = draft_rows;
+        entry.target_swa_oldest = target_swa_oldest;
+        entry.draft_kv_oldest = draft_kv_oldest;
+        entry.draft_kv_valid_from = draft_kv_valid_from;
+        if (keep_prompt_ckpt) {
+            entry.prompt_swa_ckpt = std::move(live_prompt_swa_ckpt);
+            live_prompt_swa_ckpt.clear();
+        }
+
+        size_t g_off = 0, s_off = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const int d = model.layers[l].device;
+            void* kp = nullptr;
+            void* vp = nullptr;
+            size_t rb = 0;
+            solo_layer_kv_ptrs(l, kp, vp, rb);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            if (cfg.sw_pattern[l] == 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.global_kv.data() + g_off, kp, global_half,
+                    cudaMemcpyDeviceToHost, ws[d].stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.global_kv.data() + g_off + global_half, vp, global_half,
+                    cudaMemcpyDeviceToHost, ws[d].stream));
+                g_off += 2u * global_half;
+            } else if (swa_half > 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.swa_kv.data() + s_off, kp, swa_half,
+                    cudaMemcpyDeviceToHost, ws[d].stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.swa_kv.data() + s_off + swa_half, vp, swa_half,
+                    cudaMemcpyDeviceToHost, ws[d].stream));
+                s_off += 2u * swa_half;
+            }
+        }
+        if (draft_bytes > 0) {
+            const int dd = model.draft_device;
+            auto& dw = ws[dd];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dd));
+            size_t d_off = 0;
+            for (int l = 0; l < dc.n_layers; ++l) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.draft_kv.data() + d_off, dw.df_cache_k[static_cast<size_t>(l)], draft_half,
+                    cudaMemcpyDeviceToHost, dw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    entry.draft_kv.data() + d_off + draft_half, dw.df_cache_v[static_cast<size_t>(l)], draft_half,
+                    cudaMemcpyDeviceToHost, dw.stream));
+                d_off += 2u * draft_half;
+            }
+        }
+        sync_all_devices();
+
+        const size_t entry_bytes = entry.total_bytes();
+        conv_cache.insert(std::move(entry));
+        const double ms = (now_sec() - t0) * 1000.0;
+        std::fprintf(stderr,
+                     "[glimmer] conversation cache: parked %d tokens (%.1f MiB in %.1f ms); parked=%zu bytes=%zu evictions=%llu\n",
+                     saved_len, static_cast<double>(entry_bytes) / (1024.0 * 1024.0), ms,
+                     conv_cache.entries.size(), conv_cache.used_bytes(),
+                     static_cast<unsigned long long>(conv_cache.evictions));
+    }
+
+    bool restore_parked_conversation(int idx, int restore_len, bool use_prompt_swa_ckpt) {
+        if (paged_batch_active || idx < 0 || static_cast<size_t>(idx) >= conv_cache.entries.size()) return false;
+        const auto& entry = conv_cache.entries[static_cast<size_t>(idx)];
+        if (restore_len <= 0 || restore_len > entry.saved_len) return false;
+
+        const double t0 = now_sec();
+        ensure_kv_mapped(restore_len);
+        const auto& cfg = model.cfg;
+        const auto& dc = model.df_cfg;
+        const size_t global_rb = kv_row_bytes_for_mode(global_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t swa_rb = kv_row_bytes_for_mode(swa_kv_mode, cfg.n_kv, cfg.head_dim);
+        const size_t saved_g_half = static_cast<size_t>(entry.saved_len) * global_rb;
+        const size_t copy_g_half = static_cast<size_t>(restore_len) * global_rb;
+
+        const bool use_ckpt = use_prompt_swa_ckpt && entry.prompt_swa_ckpt.valid();
+        const std::vector<uint8_t>& swa_src = use_ckpt ? entry.prompt_swa_ckpt.swa_kv : entry.swa_kv;
+        const int swa_rows = use_ckpt ? entry.prompt_swa_ckpt.swa_rows_saved : entry.swa_rows_saved;
+        const size_t swa_half = static_cast<size_t>(swa_rows) * swa_rb;
+        const int64_t restored_swa_oldest = use_ckpt ? entry.prompt_swa_ckpt.target_swa_oldest : entry.target_swa_oldest;
+
+        kv_corrupted = true;
+        size_t g_off = 0, s_off = 0, h2d_bytes = 0;
+        for (int l = 0; l < cfg.n_layers; ++l) {
+            const int d = model.layers[l].device;
+            void* kp = nullptr;
+            void* vp = nullptr;
+            size_t rb = 0;
+            solo_layer_kv_ptrs(l, kp, vp, rb);
+            GLIMMER_CUDA_CHECK(cudaSetDevice(d));
+            if (cfg.sw_pattern[l] == 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    kp, entry.global_kv.data() + g_off, copy_g_half,
+                    cudaMemcpyHostToDevice, ws[d].stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    vp, entry.global_kv.data() + g_off + saved_g_half, copy_g_half,
+                    cudaMemcpyHostToDevice, ws[d].stream));
+                g_off += 2u * saved_g_half;
+                h2d_bytes += 2u * copy_g_half;
+            } else if (swa_half > 0) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    kp, swa_src.data() + s_off, swa_half,
+                    cudaMemcpyHostToDevice, ws[d].stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    vp, swa_src.data() + s_off + swa_half, swa_half,
+                    cudaMemcpyHostToDevice, ws[d].stream));
+                s_off += 2u * swa_half;
+                h2d_bytes += 2u * swa_half;
+            }
+        }
+        if (!use_ckpt && dc.enabled && !entry.draft_kv.empty() && entry.draft_rows_saved > 0) {
+            const int dd = model.draft_device;
+            auto& dw = ws[dd];
+            GLIMMER_CUDA_CHECK(cudaSetDevice(dd));
+            const size_t draft_half = static_cast<size_t>(entry.draft_rows_saved) *
+                                      static_cast<size_t>(dc.n_kv) * static_cast<size_t>(dc.head_dim) * sizeof(__half);
+            size_t d_off = 0;
+            for (int l = 0; l < dc.n_layers; ++l) {
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    dw.df_cache_k[static_cast<size_t>(l)], entry.draft_kv.data() + d_off, draft_half,
+                    cudaMemcpyHostToDevice, dw.stream));
+                GLIMMER_CUDA_CHECK(cudaMemcpyAsync(
+                    dw.df_cache_v[static_cast<size_t>(l)], entry.draft_kv.data() + d_off + draft_half, draft_half,
+                    cudaMemcpyHostToDevice, dw.stream));
+                d_off += 2u * draft_half;
+                h2d_bytes += 2u * draft_half;
+            }
+            draft_kv_oldest = entry.draft_kv_oldest;
+            draft_kv_valid_from = entry.draft_kv_valid_from;
+        } else {
+            draft_kv_oldest = restore_len;
+            draft_kv_valid_from = restore_len;
+        }
+        sync_all_devices();
+
+        cached_prompt.assign(entry.tokens.begin(), entry.tokens.begin() + restore_len);
+        cached_prompt_turn_len = std::min(entry.prompt_len, restore_len);
+        kv_valid_end = restore_len;
+        target_swa_oldest = restored_swa_oldest;
+        live_prompt_swa_ckpt.clear();
+        kv_corrupted = false;
+
+        conv_cache.touch(idx);
+        const double ms = (now_sec() - t0) * 1000.0;
+        std::fprintf(stderr,
+                     "[glimmer] conversation cache: restored %d tokens (%.1f MiB in %.1f ms); parked=%zu bytes=%zu\n",
+                     restore_len, static_cast<double>(h2d_bytes) / (1024.0 * 1024.0), ms,
+                     conv_cache.entries.size(), conv_cache.used_bytes());
+        return true;
     }
 
     bool allow_tc16(const DeviceWorkspace& w) const noexcept {
@@ -1826,6 +2157,11 @@ struct GlimmerEngine::Impl {
                      ws[0].tile_deq_pool_bytes / (1024u * 1024u), use_bitplane_head ? 1 : 0,
                      can_gpu_embed() ? 1 : 0, rt_info.cpu_ffn_layers_split,
                      rt_info.total_cpu_ffn_groups, static_cast<long long>(total_phys_pages));
+        if (!paged_batch_active && opts.conversation_cache_mib > 0) {
+            conv_cache.configure(opts.conversation_cache_mib, opts.conversation_cache_min_tokens);
+            std::fprintf(stderr, "[glimmer] conversation cache: ON (budget=%d MiB, min_tokens=%d)\n",
+                         opts.conversation_cache_mib, conv_cache.min_tokens);
+        }
     }
 
     void destroy_captured_graphs() {
@@ -4680,6 +5016,53 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
     return matched;
 }
 
+int GlimmerEngine::prepare_prefix_cache(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) {
+    const int live_match = match_cached_prefix(expanded_ids, reuse_prefix, clamp_fn);
+    if (!impl_->conv_cache.enabled() || impl_->paged_batch_active) {
+        return live_match;
+    }
+
+    int live_ckpt_match = 0;
+    if (reuse_prefix && !impl_->kv_corrupted && impl_->live_prompt_swa_ckpt.valid()) {
+        live_ckpt_match = GlimmerConvCache::match_prompt_swa_ckpt(
+            impl_->cached_prompt, impl_->live_prompt_swa_ckpt, expanded_ids, true, clamp_fn,
+            impl_->target_sw_win, impl_->active_target_swa_ring_cap());
+    }
+
+    ConvCacheMatch parked_best = impl_->conv_cache.find_best_match(
+        expanded_ids, reuse_prefix, clamp_fn,
+        impl_->target_sw_win, impl_->active_target_swa_ring_cap());
+
+    const int live_best = std::max(live_match, live_ckpt_match);
+    const int live_len = static_cast<int>(impl_->cached_prompt.size());
+
+    if (parked_best.index >= 0 && parked_best.matched_tokens > live_best) {
+        if (!impl_->kv_corrupted &&
+            impl_->conv_cache.should_park_live(live_len, impl_->cached_prompt_turn_len, live_best)) {
+            impl_->park_live_conversation(parked_best.index);
+        }
+        if (parked_best.index >= 0 &&
+            impl_->restore_parked_conversation(
+                parked_best.index, parked_best.matched_tokens, parked_best.use_prompt_swa_ckpt)) {
+            return parked_best.matched_tokens;
+        }
+    }
+
+    if (live_ckpt_match > live_match) {
+        if (impl_->restore_live_swa_checkpoint(live_ckpt_match)) {
+            return live_ckpt_match;
+        }
+    }
+
+    if (!impl_->kv_corrupted &&
+        impl_->conv_cache.should_park_live(live_len, impl_->cached_prompt_turn_len, live_match)) {
+        int no_protect = -1;
+        impl_->park_live_conversation(no_protect);
+    }
+    return live_match;
+}
+
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
                                   std::vector<uint16_t>* out_bf16, std::string& err,
                                   const std::function<bool()>& should_cancel) {
@@ -4762,6 +5145,8 @@ void GlimmerEngine::prefill_tokens(const int32_t* token_ids, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_prompt_turn_len = 0;
+    impl_->live_prompt_swa_ckpt.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -4825,6 +5210,8 @@ void GlimmerEngine::ingest_embeddings(const float* emb_f32, int T, int pos0,
     }
     Impl::CacheInvalidateGuard inv_guard(impl_.get());
     impl_->cached_prompt.clear();
+    impl_->cached_prompt_turn_len = 0;
+    impl_->live_prompt_swa_ckpt.clear();
     if (pos0 == 0) {
         impl_->release_solo_paged_slot0();
         impl_->target_swa_oldest = 0;
@@ -5063,7 +5450,7 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
     int cached = 0;
     if (pos0_override < 0 && reuse_prefix) {
-        cached = match_cached_prefix(prompt_ids, true);
+        cached = prepare_prefix_cache(prompt_ids, true);
     }
     if (cached == 0 && start_pos == 0) {
         impl_->release_solo_paged_slot0();
@@ -5170,6 +5557,9 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 #endif
     }
     if (cached == 0 && start_pos == 0) impl_->kv_corrupted = false;
+    if (impl_->conv_cache.enabled() && !impl_->paged_batch_active && pos >= impl_->conv_cache.min_tokens) {
+        impl_->capture_live_prompt_swa_checkpoint(pos);
+    }
     if (use_dflash) {
         const int dd = impl_->model.draft_device;
         const int df_min = static_cast<int>(std::max<int64_t>(
@@ -5225,13 +5615,17 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
     if (on_delta && !on_delta({tok})) {
         if (cache_prefix_override != nullptr) {
             impl_->cached_prompt = *cache_prefix_override;
+            impl_->cached_prompt_turn_len = static_cast<int>(impl_->cached_prompt.size());
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else if (pos0_override < 0) {
             impl_->cached_prompt = prompt_ids;
+            impl_->cached_prompt_turn_len = static_cast<int>(impl_->cached_prompt.size());
             impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
         } else {
             impl_->release_solo_paged_slot0();
             impl_->cached_prompt.clear();
+            impl_->cached_prompt_turn_len = 0;
+            impl_->live_prompt_swa_ckpt.clear();
             impl_->target_swa_oldest = 0;
             impl_->draft_kv_oldest = 0;
             impl_->draft_kv_valid_from = 0;
@@ -5595,15 +5989,19 @@ std::vector<int32_t> GlimmerEngine::generate_with_prefix_cache(
 
     if (cache_prefix_override != nullptr) {
         impl_->cached_prompt = *cache_prefix_override;
+        impl_->cached_prompt_turn_len = static_cast<int>(cache_prefix_override->size());
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else if (pos0_override < 0) {
         impl_->cached_prompt = prompt_ids;
+        impl_->cached_prompt_turn_len = static_cast<int>(prompt_ids.size());
         impl_->cached_prompt.insert(impl_->cached_prompt.end(), generated.begin(), generated.end() - 1);
         impl_->kv_valid_end = static_cast<int>(impl_->cached_prompt.size());
     } else {
         impl_->release_solo_paged_slot0();
         impl_->cached_prompt.clear();
+        impl_->cached_prompt_turn_len = 0;
+        impl_->live_prompt_swa_ckpt.clear();
         impl_->target_swa_oldest = 0;
         impl_->draft_kv_oldest = 0;
         impl_->draft_kv_valid_from = 0;

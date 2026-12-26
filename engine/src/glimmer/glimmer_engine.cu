@@ -8177,6 +8177,11 @@ int GlimmerEngine::match_cached_prefix(const std::vector<int32_t>& expanded_ids,
     return matched;
 }
 
+int GlimmerEngine::prepare_prefix_cache(const std::vector<int32_t>& expanded_ids, bool reuse_prefix,
+                                        const std::function<int(int)>& clamp_fn) {
+    return match_cached_prefix(expanded_ids, reuse_prefix, clamp_fn);
+}
+
 bool GlimmerEngine::prepare_image(const std::string& image_path, uint64_t& out_hash, int& out_tokens,
                                   std::vector<uint16_t>* out_bf16, std::string& err,
                                   const std::function<bool()>& should_cancel) {

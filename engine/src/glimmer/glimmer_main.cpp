@@ -783,7 +783,7 @@ int run_serve_line_proto(GlimmerEngine& engine, int capacity, int gpus) {
                 reported_prompt_tokens = static_cast<size_t>(mm_total_tokens);
                 const bool can_mm_cache = (r.pos0_override < 0 && r.cache_prompt && mm_plan.tail_is_text);
                 if (can_mm_cache) {
-                    mm_cached = engine.match_cached_prefix(
+                    mm_cached = engine.prepare_prefix_cache(
                         mm_plan.expanded_ids, true,
                         [&](int m) { return clamp_multimodal_prefix_reuse(mm_plan, m); });
                 }
@@ -1531,7 +1531,8 @@ void print_usage() {
               << "                 [--host-selector auto|0|1] [--cpu-ffn auto|N] [--suffix auto|0|1]\n"
               << "                 [--draft-k 4|7|8|15] [--prefill-fp8 auto|0|1]\n"
               << "                 [--vision-mode auto|cpu|gpu] [--mmproj-ram 0|1]\n"
-              << "                 [--kv-spill-dir DIR] [--fast-exp2] [--no-tc16]\n"
+              << "                 [--kv-spill-dir DIR] [--conversation-cache-mib N]\n"
+              << "                 [--conversation-cache-min-tokens N] [--fast-exp2] [--no-tc16]\n"
               << "                 [--profile-ops] [--profile]\n"
               << "                 [--ids CSV_OR_FILE] [--max-tokens N] [--temp T]\n"
               << "                 [--jobs JOBS.jsonl --jobs-out DIR]\n"
@@ -1598,6 +1599,10 @@ int main(int argc, char** argv) {
                 }
             } else if (a == "--kv-spill-dir" && i + 1 < argc) {
                 opts.kv_spill_dir = argv[++i];
+            } else if (a == "--conversation-cache-mib" && i + 1 < argc) {
+                opts.conversation_cache_mib = std::max(0, std::stoi(argv[++i]));
+            } else if (a == "--conversation-cache-min-tokens" && i + 1 < argc) {
+                opts.conversation_cache_min_tokens = std::max(0, std::stoi(argv[++i]));
             } else if (a == "--gpus" && i + 1 < argc) {
                 opts.gpus = std::stoi(argv[++i]);
             } else if ((a == "--capacity" || a == "--ctx" || a == "--max-context") && i + 1 < argc) {
